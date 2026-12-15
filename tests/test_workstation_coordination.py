@@ -218,8 +218,9 @@ class CoordinationHelperTests(unittest.TestCase):
         self.helper.attach_phase(request, 'phase-one')
         self.assertEqual(request['workstation_phase'], metadata())
         self.assertEqual(request['workstation_phase']['ticket_id'], 'ticket-one')
-        self.bridge.require_active_phase.assert_called_once_with('phase-one', 'painter')
-        self.bridge.require_scopes.assert_called_once_with('phase-one', ['editor'])
+        store = self.bridge.Store.return_value
+        self.bridge.require_active_phase.assert_called_once_with('phase-one', 'painter', store=store)
+        self.bridge.require_scopes.assert_called_once_with('phase-one', ['editor'], store=store)
         self.bridge.bind_handoff.assert_called_once_with('phase-one', 'substance-tools', 'native-one', 'C:/work/asset.spp')
         self.assertTrue(self.helper.can_execute(request))
 
@@ -241,6 +242,17 @@ class CoordinationHelperTests(unittest.TestCase):
             self.assertFalse(self.helper.can_execute(request))
             self.assertEqual(request, original)
         self.bridge.can_execute_handoff.assert_not_called()
+
+    def test_only_the_store_handle_is_reused_never_execution_permission(self):
+        request = coordinated_request()
+        self.bridge.can_execute_handoff.side_effect = [True, False, True]
+        self.assertTrue(self.helper.can_execute(request))
+        self.assertFalse(self.helper.can_execute(request))
+        self.bridge.Store.assert_called_once()
+        self.bridge.db_path.return_value = 'different.db'
+        self.assertTrue(self.helper.can_execute(request))
+        self.assertEqual(self.bridge.Store.call_count, 2)
+        self.assertEqual(self.bridge.can_execute_handoff.call_count, 3)
 
     def test_bridge_failure_preserves_native_request(self):
         request = coordinated_request()
@@ -325,7 +337,10 @@ class BridgeLoaderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, WORKSTATION_QUEUE_REPO=directory):
             source = Path(directory) / 'pipeline_bridge.py'
             source.write_text('RULE = "old"\ndef rule(): return RULE\n', encoding='utf-8')
-            with mock.patch.dict(sys.modules, {name: None for name in ('queue_store', 'work_phases', 'wq_paths', 'machine_capacity')}):
+            (Path(directory) / 'machine_capacity.py').write_text('# test capacity module\n', encoding='utf-8')
+            with mock.patch.dict(sys.modules):
+                for name in ('queue_store', 'work_phases', 'wq_paths', 'machine_capacity'):
+                    sys.modules.pop(name, None)
                 old = helper._bridge()
                 stamp = source.stat().st_mtime_ns
                 source.write_text('RULE = "new"\ndef rule(): return RULE\n', encoding='utf-8')

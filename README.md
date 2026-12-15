@@ -1,5 +1,15 @@
 # Substance Import-Export Tools
 
+For **Blender bakes that must deliver an SPP**, use the existing Substance Tools
+CREATE, UPDATE or selected-set dispatch with an admitted Painter phase. The
+[bake backend and saved-project check](docs/painter_offline.md) are part of
+that handoff. Run `uv run painter_offline.py verify-bake path/to/asset_SP.spp`
+to inspect the recorded backend, elapsed times and embedded CLI maps.
+
+Use the [offline CLI](docs/painter_offline.md) to inspect saved SPP channels,
+extract embedded maps, reuse exported PNGs, or bake directly from meshes.
+Run `uv run painter_offline.py --help` without opening Blender or Painter.
+
 > Adobe Substance 3D Designer live MCP support is available in
 > [`designer_mcp/`](designer_mcp/README.md).
 

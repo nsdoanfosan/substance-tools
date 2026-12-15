@@ -801,6 +801,7 @@ def _request_result_payload(request):
         "_low_reloaded",
         "_save_retry_count",
         "_loaded_from_pending",
+        "_cli_job",
         "_pending_request_claimed",
     ):
         saved.pop(key, None)
@@ -933,6 +934,13 @@ def _process_export_request():
             else None
         )
         channel_audit = _ensure_cloth_export_channels(request)
+        saved_stamp = None
+        try:
+            from . import offline_exports
+            if not substance_painter.project.needs_saving():
+                saved_stamp = offline_exports.stamp(project_path)
+        except Exception as error:
+            _log(f"Offline export index unavailable: {error}")
         export_list = []
         for texture_set in substance_painter.textureset.all_texture_sets():
             for stack in texture_set.all_stacks():
@@ -959,6 +967,14 @@ def _process_export_request():
             raise RuntimeError("; ".join(errors) or "No Painter export preset candidate worked")
         status_name = getattr(result.status, "name", str(result.status))
         success = status_name.lower() == "success"
+        # Hash before publishing SUCCESS, as Blender may immediately rename the files.
+        offline_record = None
+        if success and saved_stamp:
+            try:
+                if not substance_painter.project.needs_saving():
+                    offline_record = offline_exports.capture(request, result.textures, saved_stamp)
+            except Exception as error:
+                _log(f"Skipping offline export index: {error}")
         _write_json(result_path, {
             "request_id": request_id,
             "status": "SUCCESS" if success else "ERROR",
@@ -971,6 +987,11 @@ def _process_export_request():
             "source_state_receipt": source_state_receipt,
         })
         if success:
+            if offline_record:
+                try:
+                    offline_exports.publish(project_path, offline_record)
+                except Exception as error:
+                    _log(f"Could not save offline export index: {error}")
             _phase_complete(request)
         else:
             _phase_fail(request, result.message)
@@ -1837,6 +1858,11 @@ def _configure_baking(request):
             "antialiasing": requested_settings["antialiasing"],
             "id_source": requested_settings["id_source"],
             "resolution": resolution,
+            "enabled_bakers": [
+                name for name in settings.get("mesh_maps", [])
+                if getattr(substance_painter.textureset.MeshMapUsage, name, None) in texture_set_enabled_maps
+            ] if should_bake else [],
+            "id_baker_omitted": preserved_id is not None,
             "observed_labels": {
                 "match": _enum_label_for_value(match, match_value),
                 "antialiasing": _enum_label_for_value(
@@ -2650,6 +2676,16 @@ def _save_successful_request():
         _require_requested_project_open(request, "save the successful bake")
         if lifecycle is not None and not lifecycle.can_save():
             raise RuntimeError("Native bake ownership became uncertain before save")
+        result = request.get('bake_backend_result', {})
+        if result.get('used') in ('CLI', 'CLI_REUSE'):
+            from . import cli_bake
+            cli_bake.verify(substance_painter, request, _cli_sets())
+            if result['used'] == 'CLI':
+                cli_bake.remember(substance_painter, request, _cli_sets(), metadata)
+        elif result.get('used') == 'PAINTER':
+            from . import cli_bake
+            if metadata.get(cli_bake.CACHE_KEY):
+                metadata.set(cli_bake.CACHE_KEY, "")
         project_path = substance_painter.project.file_path()
         requested_path = request["spp"]
         if project_path and (
@@ -2679,6 +2715,21 @@ def _save_successful_request():
                 raise RuntimeError("Native save returned without a clean, idle project")
             if not lifecycle.saved():
                 raise RuntimeError("The saved bake no longer matches its active execution")
+        if result.get("used") in ("CLI", "CLI_REUSE"):
+            _require_requested_project_open(request, "verify the saved CLI bake")
+            if (substance_painter.project.is_busy() or substance_painter.project.needs_saving()):
+                raise RuntimeError("CLI project save was not confirmed idle and clean")
+        backend = request.get("bake_backend_result")
+        if backend:
+            if backend["used"] in ("CLI", "CLI_REUSE"):
+                from . import cli_bake
+                if (not Path(requested_path).is_file() or not Path(requested_path).stat().st_size
+                        or _normalized_path(substance_painter.project.file_path()) != _normalized_path(requested_path)):
+                    raise RuntimeError("CLI maps require the exact saved SPP")
+                cli_bake.verify(substance_painter, request, _cli_sets())
+            backend.update(saved_spp=requested_path, save_ms=round(_elapsed_ms(started), 1),
+                           accepted_to_save_ms=round(_elapsed_ms(request.get("_accepted_perf", started)), 1))
+            _log_timing(f"Bake backend {backend['used']} saved SPP, accepted to save {backend['accepted_to_save_ms']} ms")
         completion_options = ({'completion_guard': lifecycle.can_complete}
                               if lifecycle is not None else {})
         if not _mark_request_success(request, complete_phase=True, **completion_options):
@@ -2686,6 +2737,13 @@ def _save_successful_request():
                 "Painter project saved, but the durable request receipt could not be updated"
             )
         _delete_claimed_pending_request(request)
+        # Painter may lazily read imported PNGs during save_as(), including retries.
+        cli_job = request.pop('_cli_job', None)
+        if cli_job is not None:
+            try:
+                cli_job.temp.cleanup()
+            except OSError as error:
+                _log(f"Could not remove completed CLI scratch directory: {error}")
         _log(f"Bake succeeded and project was saved: {requested_path}")
         _log_timing(f"post-bake layer update/save took {_elapsed_ms(started):.1f} ms")
     except Exception as error:
@@ -2972,6 +3030,9 @@ def _on_baking_ended(event):
         )
         _active_bake_callback = None
     if _active_request is not None and _active_request.get("_bake_started_perf"):
+        _active_request.get("bake_backend_result", {}).update(
+            bake_ms=round(_elapsed_ms(_active_request["_bake_started_perf"]), 1),
+            relaunches=_active_request.get("_bake_relaunches", 0))
         _log_timing(
             "baking process ended after "
             f"{(time.perf_counter() - _active_request['_bake_started_perf']) * 1000.0:.1f} ms"
@@ -3025,6 +3086,85 @@ def _start_single_texture_set_bake(request, texture_set_name):
     _single_shot_guarded(3000, _save_successful_request, request)
 
 
+def _fail_bake_launch(request, message):
+    global _processing, _active_request, _active_bake_callback
+    if _active_bake_callback is not None:
+        substance_painter.event.DISPATCHER.disconnect(
+            substance_painter.event.BakingProcessEnded,
+            _active_bake_callback,
+        )
+        _active_bake_callback = None
+    _log(message)
+    _mark_request_failed(request, message)
+    _active_request = None
+    _processing = False
+
+
+def _cli_sets():
+    return {_texture_set_name(ts): ts for ts in substance_painter.textureset.all_texture_sets()}
+
+
+def _route_bake(request):
+    from . import cli_bake
+    reason = cli_bake.native_reason(request)
+    if (request.get('bake_backend', 'AUTO') == 'AUTO' and request.get('action') == 'UPDATE'
+            and request.get('workstation_phase') and reason == cli_bake.NATIVE_DEFAULT):
+        try:
+            hit = cli_bake.reuse(substance_painter, request, _cli_sets(),
+                                 substance_painter.project.Metadata(METADATA_CONTEXT))
+        except Exception as error:
+            _log(f"Embedded CLI maps could not be verified: {error}")
+            hit = False
+        if hit:
+            _log("Verified embedded CLI maps, saving the exact requested SPP without recomputing")
+            _single_shot_guarded(0, _save_successful_request, request)
+            return True
+    result = request["bake_backend_result"] = {
+        "requested": request.get("bake_backend", "AUTO"), "used": "PAINTER" if reason else "CLI",
+        "reason": reason or "Designer CLI with embedded Painter mesh maps",
+    }
+    if reason:
+        if result["requested"] == "CLI":
+            raise RuntimeError(f"Cannot honor explicit CLI bake: {reason}")
+        _log(f"Painter native bake: {reason}")
+        return False
+    result['input_key'] = cli_bake.input_key(request)
+    job = cli_bake.Job(_request_result_payload(request))
+    _log(f"Started Designer CLI for request {request['request_id']} under its Painter phase")
+
+    def check_project():
+        _require_requested_project_open(request, "apply CLI mesh maps")
+        if (not _matching_request_paths(request) or (request.get('_pending_request_claimed')
+                and not _same_pending_request(_load_pending_request(), request))):
+            raise RuntimeError("Painter bake ticket was replaced during CLI computation")
+
+    def poll():
+        _phase_heartbeat(request)
+        if job.process.poll() is None or substance_painter.project.is_busy():
+            _single_shot_guarded(200, poll, request)
+            return
+        try:
+            check_project()
+            if result['input_key'] != cli_bake.input_key(request):
+                raise RuntimeError("CLI mesh inputs or settings changed before assignment")
+            rows = job.result(request)
+            result["bake_ms"] = round(_elapsed_ms(job.started), 1)
+            started = time.perf_counter()
+            request['_cli_job'] = job
+            cli_bake.assign(substance_painter, request, job.out, rows, _cli_sets(), check_project)
+            result["import_ms"] = round(_elapsed_ms(started), 1)
+            _log_timing(f"CLI computed {len(rows)} maps in {result['bake_ms']} ms, import {result['import_ms']} ms")
+            _single_shot_guarded(0, _save_successful_request, request)
+        except Exception as error:
+            _fail_bake_launch(request, f"CLI bake failed before SPP save: {error}")
+        finally:
+            if '_cli_job' not in request:
+                job.temp.cleanup()
+
+    _single_shot_guarded(200, poll, request)
+    return True
+
+
 def _start_bake(request):
     global _processing, _active_request, _active_bake_callback
     if not _phase_allowed(request):
@@ -3045,6 +3185,8 @@ def _start_bake(request):
         _configure_baking(request)
         _require_requested_project_open(request, "start configured mesh-map baking")
         _log_timing(f"_configure_baking returned after {_elapsed_ms(started):.1f} ms")
+        if _route_bake(request):
+            return
         manual_start = bool(request.get("manual_bake_start") or request.get("settings", {}).get("manual_bake_start"))
         single_texture_set = None if manual_start else _single_rebake_texture_set(request)
         if single_texture_set:
@@ -3425,6 +3567,12 @@ def start_plugin():
     global _active_bake_callback
     if _started:
         return
+    import importlib
+    import sys
+    for child in ('.cli_bake', '.workstation_coordination'):
+        module = sys.modules.get(__package__ + child)
+        if module is not None:
+            importlib.reload(module)
     _close_bake_lifecycle()
     if _active_bake_callback is not None:
         try:

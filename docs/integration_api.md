@@ -21,6 +21,12 @@ Substance Tools accepts.
 
 ## Direct services
 
+For the Blender to Painter workflow, see [bake selection and saved SPP verification](painter_offline.md).
+`dispatch_painter_request` and `dispatch_painter_bake` accept `bake_backend`.
+The default `AUTO` reuses verified embedded CLI maps on unchanged updates and
+uses Painter for fresh work. Choose `CLI` to compute and embed new maps or
+`PAINTER` to force a native bake. Check the saved SPP receipt after dispatch.
+
 Quad Remesher exposes version 1:
 
 ```python

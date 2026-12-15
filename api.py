@@ -88,6 +88,13 @@ def get_capabilities():
   return _receipt(
     'get_capabilities',
     {
+      'bake_backends': {
+        'AUTO': 'Reuse unchanged embedded CLI maps on UPDATE, otherwise bake in Painter',
+        'CLI': 'Run Designer baker and embed the results in the requested SPP',
+        'PAINTER': 'Force a fresh native Painter bake',
+      },
+      'default_bake_backend': 'AUTO',
+      'bake_completion': 'Require matching SUCCESS and native_completion_kind=saved. Inspect bake_backend_result.',
       'owns': [
         'Baking/high and Baking/low classification',
         'Painter-safe High/Low names and isolated Low materials',
@@ -102,27 +109,29 @@ def get_capabilities():
   )
 
 
-def dispatch_painter_request(*, workstation_phase_id, action='UPDATE'):
+def dispatch_painter_request(*, workstation_phase_id, action='UPDATE', bake_backend='AUTO'):
   """Dispatch the existing native operator; this receipt is not completion."""
   if action not in {'CREATE', 'UPDATE'}:
     raise ValueError('Painter dispatch action must be CREATE or UPDATE')
   if not workstation_phase_id:
     raise ValueError('An admitted Painter work phase is required')
   result = bpy.ops.st.export_baking_to_substance_painter(
-      'EXEC_DEFAULT', action=action, workstation_phase_id=workstation_phase_id)
+      'EXEC_DEFAULT', action=action, workstation_phase_id=workstation_phase_id, bake_backend=bake_backend)
   return _receipt('dispatch_painter_request', {'dispatch_only': True,
+      'bake_backend_requested': bake_backend,
       'workstation_phase_id': workstation_phase_id, 'operator_result': sorted(result)},
       status='ERROR' if 'CANCELLED' in result else 'SUCCESS')
 
 
-def dispatch_painter_bake(*, workstation_phase_id, texture_sets=None, context=None):
+def dispatch_painter_bake(*, workstation_phase_id, texture_sets=None, context=None, bake_backend='AUTO'):
   """Use the existing selected/all bake function and native request identity."""
   if not workstation_phase_id:
     raise ValueError('An admitted Painter work phase is required')
   from .operators import send_painter_bake_request
   count = send_painter_bake_request(context or bpy.context, selected=texture_sets,
-                                   workstation_phase_id=workstation_phase_id)
+                                   workstation_phase_id=workstation_phase_id, bake_backend=bake_backend)
   return _receipt('dispatch_painter_bake', {'dispatch_only': True,
+      'bake_backend_requested': bake_backend,
       'workstation_phase_id': workstation_phase_id, 'texture_sets_queued': count})
 
 

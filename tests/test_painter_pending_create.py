@@ -384,6 +384,28 @@ class PainterPendingCreateContractTests(unittest.TestCase):
         self.assertIsNone(self.plugin._active_request)
         self.assertFalse(self.plugin._processing)
 
+    def test_cli_pngs_survive_save_retry_until_durable_success(self):
+        job = mock.Mock()
+        req = dict(self.request, _pending_request_claimed=True, _cli_job=job)
+        self.plugin._active_request = req
+        self.plugin._processing = True
+        self.assertNotIn("_cli_job", self.plugin._request_result_payload(req))
+        self.painter.project.Metadata.return_value = mock.Mock()
+        self.painter.project.file_path.return_value = str(self.template)
+        self.painter.project.needs_saving.return_value = False
+        self.painter.project.save_as = mock.Mock(side_effect=[RuntimeError("busy"), None])
+        with (mock.patch.object(self.plugin, "_normalize_texture_set_names"),
+              mock.patch.object(self.plugin, "_apply_source_material_layers"),
+              mock.patch.object(self.plugin, "_apply_alpha_color_layers"),
+              mock.patch.object(self.plugin, "_mark_request_success", return_value=True) as saved):
+            self.plugin._save_successful_request()
+            saved.assert_not_called()
+            job.temp.cleanup.assert_not_called()
+            self.assertIs(self.plugin._active_request["_cli_job"], job)
+            self.plugin._save_successful_request()
+            saved.assert_called_once()
+            job.temp.cleanup.assert_called_once()
+
     def test_update_cannot_match_unsaved_or_template_project_by_mesh_only(self):
         self.request.update({"action": "UPDATE", "spp_existed": True})
         self._write_pending_request()

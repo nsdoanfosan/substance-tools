@@ -934,6 +934,11 @@ class ExportBakingToSubstancePainterOperator(bpy.types.Operator):
   bl_options = {'REGISTER'}
   workstation_phase_id: bpy.props.StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'})
   manual_bake_start: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
+  bake_backend: bpy.props.EnumProperty(
+    items=[('AUTO', 'Auto', 'Reuse verified CLI maps when unchanged or bake in Painter'),
+           ('PAINTER', 'Painter', 'Use Painter baking'),
+           ('CLI', 'CLI', 'Use Designer mesh maps in the saved Painter project')],
+    default='AUTO', options={'HIDDEN', 'SKIP_SAVE'})
 
   action: bpy.props.EnumProperty(
     name='Action',
@@ -1530,6 +1535,7 @@ class ExportBakingToSubstancePainterOperator(bpy.types.Operator):
       'retired_alpha_texture_sets': retired_alpha_texture_sets,
       'alpha_retired_changed': alpha_retired_changed,
       'manual_bake_start': bool(self.manual_bake_start),
+      'bake_backend': getattr(self, 'bake_backend', 'AUTO'),
       'back_normal_hashes': back_normal_hashes,
       'back_normal_changed': back_normal_changed,
       'settings': settings,
@@ -1715,7 +1721,7 @@ class StripMaterialPrefixOperator(bpy.types.Operator):
     return {'FINISHED'}
 
 
-def send_painter_bake_request(context, selected=None, *, workstation_phase_id=''):
+def send_painter_bake_request(context, selected=None, *, workstation_phase_id='', bake_backend='AUTO'):
   """Export meshes and ask Painter to reload + bake mesh maps via the JSON request.
 
   ``selected`` is a set of Texture Set names to bake; ``None`` bakes all of them.
@@ -1724,6 +1730,8 @@ def send_painter_bake_request(context, selected=None, *, workstation_phase_id=''
   Raises RuntimeError with a user-facing message on any validation/export failure.
   Returns the number of Texture Sets queued for baking.
   """
+  if bake_backend not in {'AUTO', 'CLI', 'PAINTER'}:
+    raise ValueError('Expected AUTO, CLI or PAINTER')
   workstation.require_phase(workstation_phase_id)
   if not bpy.data.filepath:
     raise RuntimeError('Save the .blend file before baking')
@@ -1871,6 +1879,7 @@ def send_painter_bake_request(context, selected=None, *, workstation_phase_id=''
     'source_normal_mesh_maps': source_normal_mesh_maps,
     'source_normal_mesh_hashes': hash_nested_existing_paths(source_normal_mesh_maps),
     'settings': settings,
+    'bake_backend': bake_backend,
     'pipeline_hash': f'bake-{time.time_ns()}',
   }
   if meshy_source_contract:
