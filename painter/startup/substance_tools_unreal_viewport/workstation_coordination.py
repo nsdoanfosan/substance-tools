@@ -10,6 +10,7 @@ import threading
 import time
 import uuid
 from contextlib import ExitStack, contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 
@@ -45,6 +46,9 @@ def _bridge():
             entry = str(source.parent)
             sys.path.insert(0, entry)
             try:
+                # Store readiness imports capacity lazily after this path scope.
+                # Preload the stdlib helper while the queue package is reachable.
+                __import__('machine_capacity')
                 exec(compile(source.read_bytes(), str(source), 'exec'), module.__dict__)
             finally:
                 sys.path.remove(entry)
@@ -53,12 +57,20 @@ def _bridge():
         return _bridge_module
 
 
+@lru_cache(maxsize=1)
+def _phase_store(bridge, db_path):
+    # Store only holds the DB path. Its constructor checks/migrates the schema.
+    # Each check below still opens a new transaction and revalidates live ownership.
+    return bridge.Store(db_path)
+
+
 def require_phase(phase_id, *, resource=RESOURCE):
     if not phase_id:
         return None  # Existing manual buttons retain their original behavior.
     bridge = _bridge()
-    phase = bridge.require_active_phase(phase_id, resource)
-    bridge.require_scopes(phase_id, ['editor'])
+    store = _phase_store(bridge, bridge.db_path())
+    phase = bridge.require_active_phase(phase_id, resource, store=store)
+    bridge.require_scopes(phase_id, ['editor'], store=store)
     return phase
 
 
@@ -254,7 +266,10 @@ def _metadata(request):
 def can_execute(request):
     try:
         metadata = _metadata(request)
-        return metadata is None or bool(_bridge().can_execute_handoff(metadata))
+        if metadata is None:
+            return True
+        bridge = _bridge()
+        return bool(bridge.can_execute_handoff(metadata, store=_phase_store(bridge, bridge.db_path())))
     except Exception:
         return False  # Admission unavailable: keep the native request unchanged.
 

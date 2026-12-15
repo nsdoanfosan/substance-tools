@@ -1,4 +1,5 @@
 """Exercise native plugin dispatch/events/save against fake SDK events and real receipts."""
+import importlib
 import json
 import tempfile
 import types
@@ -525,6 +526,55 @@ class PainterBakeLifecycleTests(unittest.TestCase):
             callback()
         self.assert_pending()
         self.assertEqual(lifecycle.snapshot()['diagnostic'], 'native_save_busy_wait_exhausted')
+
+    def _launch_reuse(self):
+        cli = importlib.import_module('.cli_bake', self.plugin.__name__)
+        self.request.update(
+            settings={'resolution': 1024},
+            bake_settings_result={'texture_sets': {
+                name: {'enabled_bakers': ['AO']} for name in ('Wood', 'Metal')
+            }},
+        )
+        self.sdk.textureset.all_texture_sets = mock.Mock(return_value=[
+            types.SimpleNamespace(name=name, get_mesh_map_resource=mock.Mock(
+                return_value=types.SimpleNamespace(name=name)))
+            for name in ('Wood', 'Metal')
+        ])
+        self.sdk.textureset.MeshMapUsage = types.SimpleNamespace(AO='AO')
+
+        def reuse(sp, req, sets, metadata):
+            req['bake_backend_result'] = {
+                'requested': 'AUTO', 'used': 'CLI_REUSE', 'source_request_id': 'earlier',
+                'maps': [{'texture_set': name, 'usage': 'AO', 'resource': name} for name in sets],
+            }
+            return True
+
+        with mock.patch.object(cli, 'reuse', side_effect=reuse):
+            self.assertIsNone(self.launch())
+        self.sdk.baking.bake_selected_textures_async.assert_not_called()
+        self.assert_pending()
+
+    def test_verified_reuse_requires_the_same_clean_saved_spp(self):
+        self._launch_reuse()
+        self.drain_save()
+        self.sdk.project.save.assert_called_once()
+        self.phase_complete_mock.assert_called_once()
+        receipt = self.receipt()
+        self.assertEqual(receipt['status'], 'SUCCESS')
+        self.assertEqual(receipt['native_completion_kind'], 'saved')
+        self.assertEqual(receipt['bake_backend_result']['saved_spp'], str(self.spp))
+        self.assertEqual(receipt['bake_backend_result']['source_request_id'], 'earlier')
+
+    def test_dirty_spp_after_reuse_cannot_complete_phase(self):
+        self._launch_reuse()
+        self.sdk.project.needs_saving.return_value = True
+        self.drain_save()
+        self.sdk.project.save.assert_called_once()
+        self.phase_complete_mock.assert_not_called()
+        self.assertEqual(self.receipt()['status'], 'PENDING')
+        self.assertIs(self.plugin._active_request, self.request)
+        self.assertTrue(self.plugin._processing)
+        self.plugin._delete_claimed_pending_request.assert_not_called()
 
     def test_single_set_keeps_legacy_javascript_dispatch_and_save(self):
         self.request['rebake_texture_sets'] = ['Wood']

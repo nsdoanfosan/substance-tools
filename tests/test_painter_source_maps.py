@@ -620,6 +620,7 @@ class PainterSourceMapContractTests(unittest.TestCase):
         self.assertIn("normal", texture_set.mesh_maps)
         self.assertEqual(len(self.imports), imported_count)
         self.assertEqual(Parameters.instances[-1].enabled_bakers, ["mesh_ao"])
+        self.assertEqual(request["bake_settings_result"]["texture_sets"]["M_Cushion"]["enabled_bakers"], ["AO"])
         result = request["source_normal_mesh_map_result"]
         self.assertEqual(result["assigned_count"], 1)
         self.assertEqual(result["normal_baker_omitted_count"], 1)
@@ -706,6 +707,8 @@ class PainterSourceMapContractTests(unittest.TestCase):
                 "antialiasing": "X2",
                 "id_source": "MATERIAL_COLOR",
                 "resolution": 2048,
+                "enabled_bakers": ["Normal", "AO"],
+                "id_baker_omitted": False,
                 "observed_labels": {
                     "match": "By Mesh Name",
                     "antialiasing": "2x",
