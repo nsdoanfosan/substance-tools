@@ -39,6 +39,26 @@ class MeshyPipelineBlenderTests(unittest.TestCase):
     if self.pipeline.LEGACY_STATE_PROPERTY in bpy.context.scene:
       del bpy.context.scene[self.pipeline.LEGACY_STATE_PROPERTY]
 
+  def test_low_receipt_rejects_swapped_identity_and_edited_uv(self):
+    api = self.pipeline
+    bpy.ops.mesh.primitive_cube_add()
+    low = bpy.context.object
+    low[api.LOW_ID_PROPERTY] = 'accepted'
+    high = {api.SOURCE_ID_PROPERTY: 'accepted'}
+    state = {'source': {'stable_id': 'accepted'}}
+    receipt = dict(valid=True, method=api.UV_METHOD_VERSION, polygon_count=-1,
+                   low_uv_input_sha256=api._low_uv_input_digest(low))
+    low[api.LOW_UV_RECEIPT_PROPERTY] = json.dumps(receipt)
+    pair = dict(high=high, low=low, uv=receipt)
+    api._check_accepted_low(state, pair)
+    low[api.LOW_ID_PROPERTY] = 'unrelated'
+    with self.assertRaisesRegex(api.MeshyPipelineError, 'identity'):
+      api._check_accepted_low(state, pair)
+    low[api.LOW_ID_PROPERTY] = 'accepted'
+    low.data.uv_layers.active.data[0].uv.x += 0.01
+    with self.assertRaisesRegex(api.MeshyPipelineError, 'coordinates'):
+      api._check_accepted_low(state, pair)
+
   def test_v1_state_is_visible_only_as_read_only_legacy(self):
     legacy = {
       'schema_version': 1,

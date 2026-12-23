@@ -1147,6 +1147,7 @@ def confirm_uvgami_low_uv(scene, low, pending, *, manager=None):
     'created': True,
     'method': UV_METHOD_VERSION,
     'resolution': int(settings.get('resolution', 0)),
+    'low_uv_input_sha256': _low_uv_input_digest(low),
     'margin_pixels': int(settings.get('margin_pixels', 0)),
     'margin': float(settings.get('margin', 0.0)),
     'polygon_count': int(report.get('polygon_count', -1)),
@@ -1369,6 +1370,8 @@ def _refresh_recorded_low_export_unit(scene, state, *, force=False):
   low = bpy.data.objects.get(low_name or '')
   if low is None or low.type != 'MESH':
     raise MeshyPipelineError('The recorded Painter Low is missing')
+  pair = validate_adopted_pair(state)
+  _check_pair_identity(state, pair['high'], low)
   current = low_state.get('ue_unique_export_sync') or {}
   if not force and _low_export_handoff_ready(current):
     return current, False
@@ -1677,6 +1680,51 @@ def adopt_qr_result(scene, source, result, state, resolution=2048, margin_pixels
   )
 
 
+def _check_pair_identity(state, high, low):
+  expected = (state.get('source') or {}).get('stable_id')
+  if (not expected or high.get(SOURCE_ID_PROPERTY) != expected
+      or low.get(LOW_ID_PROPERTY) != expected):
+    raise MeshyPipelineError('High/Low stable identity mismatch. Check the recorded pair before export')
+
+
+def _low_uv_input_digest(low):
+  """Hash the accepted Low basis without material or viewport-only preview data."""
+  mesh = low.data
+  digest = hashlib.sha256(b'low-uv-input-v1')
+  digest.update(struct.pack('<4Q', len(mesh.vertices), len(mesh.loops),
+                            len(mesh.polygons), len(mesh.uv_layers)))
+  _hash_foreach(digest, mesh.vertices, 'co', 3, 'f')
+  _hash_foreach(digest, mesh.loops, 'vertex_index', 1, 'i')
+  _hash_foreach(digest, mesh.polygons, 'loop_total', 1, 'i')
+  for layer in mesh.uv_layers:
+    _hash_foreach(digest, layer.data, 'uv', 2, 'f')
+  return digest.hexdigest()
+
+
+def _check_accepted_low(state, pair):
+  low, uv = pair['low'], pair['uv']
+  _check_pair_identity(state, pair['high'], low)
+  if uv.get('method') != UV_METHOD_VERSION or not uv.get('valid'):
+    raise MeshyPipelineError('The accepted Low UV completion receipt is missing')
+  if low.mode != 'OBJECT':
+    raise MeshyPipelineError('Return the accepted Low to Object Mode before verification')
+  persisted = json.loads(low.get(LOW_UV_RECEIPT_PROPERTY, '{}'))
+  expected = uv.get('low_uv_input_sha256')
+  count = uv.get('polygon_count')
+  if (not low.data.uv_layers
+      or ((expected or persisted) and persisted != uv)
+      or (isinstance(count, int) and count >= 0 and len(low.data.polygons) != count)):
+    raise MeshyPipelineError('Low topology or UV receipt changed after acceptance')
+  if expected and expected != _low_uv_input_digest(low):
+    raise MeshyPipelineError('Low geometry or UV coordinates changed after acceptance')
+  # Older receipts have no coordinate digest. Never synthesize a baseline
+  # from the current mesh. Recheck current map validity with the UV owner.
+  if not expected:
+    report = validate_low_uv(low)
+    if not report.get('valid'):
+      raise MeshyPipelineError(f'Accepted Low UV is no longer valid: {report}')
+
+
 def recover_committed_adoption(scene, state):
   """Recover a name commit without repeating geometry or material scans."""
   base_name = canonical_asset_base(state['asset_base'])
@@ -1686,6 +1734,7 @@ def recover_committed_adoption(scene, state):
     return None
   if high is None or low is None or high.type != 'MESH' or low.type != 'MESH':
     raise MeshyPipelineError('A partial committed High/Low adoption was found')
+  _check_pair_identity(state, high, low)
   return {
     'high_object': high.name,
     'low_object': low.name,
@@ -1848,8 +1897,7 @@ def validate_final_meshy_pipeline(scene, state):
     raise MeshyPipelineError(
       f'High/Low names differ from the contract: {expected_high}, {expected_low}'
     )
-  if pair['uv'].get('method') != UV_METHOD_VERSION or not pair['uv'].get('valid'):
-    raise MeshyPipelineError('The one-time UVgami completion receipt is missing')
+  _check_accepted_low(state, pair)
 
   painter_defaults = {
     'antialiasing': scene.substance_tools_baking.antialiasing,
@@ -2422,6 +2470,9 @@ class VerifyMeshyPipelineOperator(bpy.types.Operator):
       state = load_pipeline_state(context.scene)
       if not state:
         raise MeshyPipelineError('No Meshy pipeline state in this scene')
+      if state.get('stage') not in {'CANONICAL_APPLIED', 'VERIFIED'}:
+        raise MeshyPipelineError('Final verification requires CANONICAL_APPLIED')
+      _check_accepted_low(state, validate_adopted_pair(state))
       handoff, changed = _refresh_recorded_low_export_unit(
         context.scene,
         state,
@@ -2434,7 +2485,7 @@ class VerifyMeshyPipelineOperator(bpy.types.Operator):
       if state['stage'] == 'VERIFIED':
         self.report(
           {'INFO'},
-          'VERIFIED receipt and current outputs still match (read-only no-op)',
+          'VERIFIED after refreshing export' if changed else 'VERIFIED receipt and current outputs still match (read-only no-op)',
         )
         return {'FINISHED'}
       state = advance_pipeline_state(state, 'VERIFIED', receipt)
